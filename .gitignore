@@ -82,3 +82,5 @@ Thumbs.db
 build/
 dist/
 *.egg-info/
+# Structured operational logs
+data/logs/
