@@ -191,6 +191,13 @@ def test_existing_batch_mismatch_is_logged(batch):
 
 
 def test_main_passes_reconciler_and_stops_spark(monkeypatch):
+    configure = Mock()
+    monkeypatch.setattr(
+        runner,
+        "configure_logging",
+        configure,
+    )
+
     spark = Mock()
     session = Mock()
     session.builder.appName.return_value.getOrCreate.return_value = spark
@@ -206,3 +213,4 @@ def test_main_passes_reconciler_and_stops_spark(monkeypatch):
     assert process.call_count == 1
     assert process.call_args.kwargs["reconciler"] is reconciler
     spark.stop.assert_called_once()
+    configure.assert_called_once_with()

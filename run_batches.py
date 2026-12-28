@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.common.config import BatchConfig
+from src.common.logging import configure_logging, get_logger
 from src.common.run_context import (
     calculate_file_checksum,
     generate_run_id,
@@ -36,6 +37,7 @@ batch_is_published_to_s3 = batch_publisher.batch_is_published_to_s3
 publish_batch_to_s3 = batch_publisher.publish_batch_to_s3
 GlueCatalog = import_module("src.storage.glue_catalog").GlueCatalog
 S3Storage = import_module("src.storage.s3_storage").S3Storage
+logger = get_logger("pipeline")
 
 
 # -------------------------------------------------------------------
@@ -131,7 +133,16 @@ def reconcile_batch(
         "CREATED", "EXISTS"
     }:
         run_record["reconciliation_status"] = "DISABLED"
+        log_batch_event(
+            run_record, "reconciliation_skipped",
+            "Athena reconciliation disabled or Glue unavailable",
+            "reconciliation", "SKIPPED", reason="dependency_disabled",
+        )
         return
+    log_batch_event(
+        run_record, "reconciliation_started",
+        "Athena reconciliation started", "reconciliation", "STARTED",
+    )
     try:
         if "valid_records" not in run_record:
             run_record.update(get_processed_counts(
@@ -146,9 +157,26 @@ def reconcile_batch(
         run_record.update(result)
         if result["reconciliation_status"] not in {"MATCH", "MISMATCH"}:
             raise RuntimeError("Unexpected Athena reconciliation status")
-    except Exception:
+    except Exception as exc:
         run_record["reconciliation_status"] = "FAILED"
+        log_batch_event(
+            run_record, "reconciliation_failed",
+            "Athena reconciliation failed", "reconciliation", "FAILED",
+            level="ERROR", error_type=type(exc).__name__,
+        )
         raise
+
+    reconciliation_status = result["reconciliation_status"]
+    log_batch_event(
+        run_record, "reconciliation_completed",
+        "Athena record count compared with Spark count",
+        "reconciliation", reconciliation_status,
+        level="ERROR" if reconciliation_status == "MISMATCH" else "INFO",
+        expected_records=result["expected_records"],
+        actual_records=result["athena_records"],
+        difference=result["difference"],
+        query_execution_id=result["query_execution_id"],
+    )
     if result["reconciliation_status"] == "MISMATCH":
         raise RuntimeError(
             f"Athena reconciliation MISMATCH for {config.batch_id}: "
@@ -196,6 +224,83 @@ def ensure_glue_partition(
 # Batch processing
 # -------------------------------------------------------------------
 
+
+def log_batch_event(
+    run_record: dict[str, Any],
+    event: str,
+    message: str,
+    stage: str,
+    status: str | None = None,
+    level: str = "INFO",
+    **details: Any,
+) -> None:
+    """Emit a structured event with batch execution context."""
+
+    context = {
+        **details,
+        "run_id": run_record["run_id"],
+        "batch_id": run_record["batch_id"],
+        "dataset": run_record["dataset"],
+        "period": run_record["period"],
+        "event": event,
+        "stage": stage,
+        "status": status,
+    }
+
+    logger.log(
+        {
+            "DEBUG": 10,
+            "INFO": 20,
+            "WARNING": 30,
+            "ERROR": 40,
+            "CRITICAL": 50,
+        }[level],
+        message,
+        extra=context,
+    )
+
+
+def log_cloud_skipped(run_record: dict[str, Any]) -> None:
+    """Explain the stages bypassed when S3 publishing is disabled."""
+    log_batch_event(
+        run_record, "s3_publication_skipped",
+        "S3 publishing disabled", "publication", "SKIPPED",
+        reason="s3_disabled",
+    )
+    log_batch_event(
+        run_record, "glue_registration_skipped",
+        "Glue registration skipped", "catalog", "SKIPPED",
+        reason="s3_disabled",
+    )
+
+
+def register_partition_with_logging(
+    catalog: GlueCatalogType | None,
+    config: BatchConfig,
+    run_record: dict[str, Any],
+) -> str:
+    """Instrument the existing Glue registration operation."""
+    if catalog is not None:
+        log_batch_event(
+            run_record, "glue_registration_started",
+            "Verifying Glue partition", "catalog", "STARTED",
+        )
+    status = ensure_glue_partition(catalog=catalog, config=config)
+    if status == "DISABLED":
+        log_batch_event(
+            run_record, "glue_registration_skipped",
+            "Glue registration disabled", "catalog", "SKIPPED",
+            reason="catalog_disabled",
+        )
+    else:
+        log_batch_event(
+            run_record, "glue_partition_verified",
+            "Glue partition registered or already correct",
+            "catalog", status,
+        )
+    return status
+
+
 def process_batch(
     spark: Any,
     config: BatchConfig,
@@ -230,12 +335,25 @@ def process_batch(
         "glue_registration_enabled": ENABLE_GLUE_REGISTRATION,
     }
 
+    current_stage = "initialization"
     try:
+        log_batch_event(
+            run_record, event="batch_started",
+            message="Batch execution started",
+            stage="initialization", status="STARTED",
+        )
+
         # -----------------------------------------------------------
         # 1. Ensure raw source exists locally
         # -----------------------------------------------------------
 
+        current_stage = "source"
+        source_status = "EXISTS"
         if not source_path.exists():
+            log_batch_event(
+                run_record, "source_download_started",
+                "Raw source download started", "source", "STARTED",
+            )
             print("Source file missing locally.")
             print("Attempting download...")
 
@@ -249,24 +367,42 @@ def process_batch(
                     f"Failed to download source file: "
                     f"{config.source_file}"
                 )
+            source_status = "DOWNLOADED"
+
+        log_batch_event(
+            run_record, "source_available",
+            "Raw source available locally", "source", source_status,
+        )
 
         # -----------------------------------------------------------
         # 2. Calculate source checksum
         # -----------------------------------------------------------
 
+        current_stage = "checksum"
         source_checksum = calculate_file_checksum(source_path)
 
         run_record["source_checksum"] = source_checksum
 
         print(f"Source checksum: {source_checksum}")
+        log_batch_event(
+            run_record, "source_checksum_calculated",
+            "Raw source checksum calculated", "checksum", "SUCCESS",
+        )
 
         # -----------------------------------------------------------
         # 3. Processing idempotency
         # -----------------------------------------------------------
 
+        current_stage = "idempotency"
         already_processed = successful_batch_exists(
             batch_id=config.batch_id,
             source_checksum=source_checksum,
+        )
+
+        log_batch_event(
+            run_record, "idempotency_checked",
+            "Historical processing state checked", "idempotency",
+            "MATCH" if already_processed else "NEW",
         )
 
         # ===========================================================
@@ -279,6 +415,11 @@ def process_batch(
             print("Skipping Spark processing.")
 
             run_record["processing_status"] = "SKIPPED_ALREADY_PROCESSED"
+            log_batch_event(
+                run_record, "processing_skipped",
+                "Previously processed source; Spark work skipped",
+                "processing", "SKIPPED", reason="already_processed",
+            )
 
             # -------------------------------------------------------
             # 3a. S3 disabled
@@ -286,12 +427,29 @@ def process_batch(
 
             if storage is None:
                 print("S3 publishing disabled.")
+                log_cloud_skipped(run_record)
+                log_batch_event(
+                    run_record, "reconciliation_skipped",
+                    "Athena reconciliation skipped", "reconciliation",
+                    "SKIPPED", reason="s3_disabled",
+                )
+                log_batch_event(
+                    run_record, event="batch_completed",
+                    message="Previously processed batch skipped",
+                    stage="completion", status="SKIPPED",
+                    reason="already_processed_s3_disabled",
+                )
                 return
 
             # -------------------------------------------------------
             # 3b. Check S3 independently
             # -------------------------------------------------------
 
+            current_stage = "publication"
+            log_batch_event(
+                run_record, "s3_publication_check_started",
+                "Checking existing S3 publication", "publication", "STARTED",
+            )
             print("Checking S3 publication state...")
 
             already_published = batch_is_published_to_s3(
@@ -307,6 +465,11 @@ def process_batch(
                 print("Batch already published successfully.")
 
                 s3_status = "EXISTS"
+                log_batch_event(
+                    run_record, "s3_publication_verified",
+                    "Existing S3 publication confirmed",
+                    "publication", "EXISTS",
+                )
 
             else:
                 print("S3 publication check: INCOMPLETE")
@@ -314,12 +477,22 @@ def process_batch(
                     "Publishing existing local outputs to S3..."
                 )
 
+                log_batch_event(
+                    run_record, "s3_publication_started",
+                    "Publishing existing local outputs",
+                    "publication", "STARTED", reason="backfill",
+                )
                 publish_summary = publish_batch_to_s3(
                     storage=storage,
                     config=config,
                 )
 
                 s3_status = "BACKFILLED"
+                log_batch_event(
+                    run_record, "s3_publication_completed",
+                    "Existing local outputs published",
+                    "publication", "BACKFILLED",
+                )
 
                 print(
                     f"S3 backfill complete: "
@@ -333,9 +506,11 @@ def process_batch(
             run_record["s3_publish_status"] = s3_status
             run_record["s3_bucket"] = storage.bucket
 
-            glue_status = ensure_glue_partition(
+            current_stage = "catalog"
+            glue_status = register_partition_with_logging(
                 catalog=catalog,
                 config=config,
+                run_record=run_record,
             )
 
             run_record.update(
@@ -347,12 +522,21 @@ def process_batch(
                 for key in ("curated_object_count", "quarantine_object_count",
                             "quality_object_count"):
                     run_record[f"s3_{key}"] = publish_summary[key]
+            current_stage = "reconciliation"
             reconcile_batch(reconciler, config, run_record)
+            current_stage = "completion"
             if (s3_status == "BACKFILLED" or glue_status == "CREATED"
                     or run_record["reconciliation_status"] == "MATCH"):
                 run_record.update(status="SUCCESS", completed_at=utc_now())
                 write_run_record(run_record)
 
+            log_batch_event(
+                run_record, event="batch_completed",
+                message="Previously processed batch execution completed",
+                stage="completion",
+                status="SUCCESS" if run_record["status"] == "SUCCESS" else "SKIPPED",
+                reason="already_processed",
+            )
             return
 
         # ===========================================================
@@ -365,6 +549,11 @@ def process_batch(
         # 4. Run Spark pipeline
         # -----------------------------------------------------------
 
+        current_stage = "processing"
+        log_batch_event(
+            run_record, "processing_started",
+            "Spark batch processing started", "processing", "STARTED",
+        )
         summary = run_batch_pipeline(
             spark=spark,
             input_path=config.input_path,
@@ -388,12 +577,31 @@ def process_batch(
         ]
 
         run_record["processing_status"] = "SUCCESS"
+        log_batch_event(
+            run_record, "processing_completed",
+            "Spark processing and local output writes completed",
+            "processing", "SUCCESS",
+        )
+        log_batch_event(
+            run_record, "quality_metrics_generated",
+            "Spark quality counts recorded",
+            "processing", "SUCCESS",
+            rows_read=run_record["rows_read"],
+            valid_records=run_record["valid_records"],
+            warning_records=run_record["warning_records"],
+            quarantined_records=run_record["quarantined_records"],
+        )
 
         # -----------------------------------------------------------
         # 5. Publish new batch to S3
         # -----------------------------------------------------------
 
         if storage is not None:
+            current_stage = "publication"
+            log_batch_event(
+                run_record, "s3_publication_started",
+                "Publishing new batch outputs", "publication", "STARTED",
+            )
             print(
                 "\nPublishing successful batch outputs to S3..."
             )
@@ -424,13 +632,20 @@ def process_batch(
                 "quality_object_count"
             ]
 
+            log_batch_event(
+                run_record, "s3_publication_completed",
+                "New batch outputs published", "publication", "SUCCESS",
+            )
+
             # -------------------------------------------------------
             # 6. Register Glue partition
             # -------------------------------------------------------
 
-            glue_status = ensure_glue_partition(
+            current_stage = "catalog"
+            glue_status = register_partition_with_logging(
                 catalog=catalog,
                 config=config,
+                run_record=run_record,
             )
 
             run_record[
@@ -438,6 +653,7 @@ def process_batch(
             ] = glue_status
 
         else:
+            log_cloud_skipped(run_record)
             run_record["s3_publish_status"] = "DISABLED"
             run_record[
                 "glue_partition_status"
@@ -447,12 +663,24 @@ def process_batch(
         # 7. Reconcile after Glue registration, then mark complete
         # -----------------------------------------------------------
 
+        current_stage = "reconciliation"
         reconcile_batch(reconciler, config, run_record)
 
+        current_stage = "completion"
         run_record["status"] = "SUCCESS"
         run_record["completed_at"] = utc_now()
 
         write_run_record(run_record)
+
+        log_batch_event(
+            run_record, event="batch_completed",
+            message="Batch execution completed",
+            stage="completion", status="SUCCESS",
+            rows_read=run_record["rows_read"],
+            valid_records=run_record["valid_records"],
+            warning_records=run_record["warning_records"],
+            quarantined_records=run_record["quarantined_records"],
+        )
 
         print(f"\nBatch complete: {config.batch_id}")
 
@@ -477,6 +705,13 @@ def process_batch(
 
         write_run_record(run_record)
 
+        log_batch_event(
+            run_record, event="batch_failed",
+            message="Batch execution failed",
+            stage=current_stage, status="FAILED", level="ERROR",
+            error_type=type(exc).__name__,
+        )
+
         print(f"\nBatch failed: {config.batch_id}")
         print(f"{type(exc).__name__}: {exc}")
 
@@ -488,6 +723,16 @@ def process_batch(
 # -------------------------------------------------------------------
 
 def main() -> None:
+    configure_logging()
+    logger.info(
+        "TransitFlow multi-batch pipeline started",
+        extra={
+            "event": "pipeline_started",
+            "stage": "initialization",
+            "status": "STARTED",
+        },
+    )
+
     print("TransitFlow multi-batch pipeline")
     print(
         f"S3 publishing enabled: "
@@ -498,29 +743,54 @@ def main() -> None:
         f"{ENABLE_GLUE_REGISTRATION}"
     )
 
-    storage = build_s3_storage()
-    catalog = build_glue_catalog()
-    reconciler = build_athena_reconciler()
-
-    spark_session = import_module("pyspark.sql").SparkSession
-    spark = (
-        spark_session.builder
-        .appName("TransitFlowBatchPipeline")
-        .getOrCreate()
-    )
-
+    current_stage = "initialization"
     try:
-        for config in BATCHES:
-            process_batch(
-                spark=spark,
-                config=config,
-                storage=storage,
-                catalog=catalog,
-                reconciler=reconciler,
-            )
+        storage = build_s3_storage()
+        catalog = build_glue_catalog()
+        reconciler = build_athena_reconciler()
 
-    finally:
-        spark.stop()
+        spark_session = import_module("pyspark.sql").SparkSession
+        spark = (
+            spark_session.builder
+            .appName("TransitFlowBatchPipeline")
+            .getOrCreate()
+        )
+
+        current_stage = "execution"
+        try:
+            for config in BATCHES:
+                process_batch(
+                    spark=spark,
+                    config=config,
+                    storage=storage,
+                    catalog=catalog,
+                    reconciler=reconciler,
+                )
+            current_stage = "cleanup"
+
+        finally:
+            spark.stop()
+
+    except Exception as exc:
+        logger.error(
+            "TransitFlow multi-batch pipeline failed",
+            extra={
+                "event": "pipeline_failed",
+                "stage": current_stage,
+                "status": "FAILED",
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise
+
+    logger.info(
+        "TransitFlow multi-batch pipeline completed",
+        extra={
+            "event": "pipeline_completed",
+            "stage": "completion",
+            "status": "SUCCESS",
+        },
+    )
 
 
 if __name__ == "__main__":
