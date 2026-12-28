@@ -30,6 +30,8 @@ CONTEXT_FIELDS = (
     "status",
     "reason",
     "duration_ms",
+    "stage_duration_ms",
+    "rows_per_second",
     "rows_read",
     "valid_records",
     "warning_records",

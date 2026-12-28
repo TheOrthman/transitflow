@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from importlib import import_module
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 # The storage modules are imported dynamically below.  Use editor-safe type
@@ -123,6 +124,21 @@ def build_athena_reconciler() -> AthenaReconciler | None:
     )
 
 
+def elapsed_ms(start_ns: int, end_ns: int | None = None) -> float:
+    """Convert a monotonic elapsed interval to milliseconds."""
+    if end_ns is None:
+        end_ns = perf_counter_ns()
+    return round((end_ns - start_ns) / 1_000_000, 3)
+
+
+def rows_per_second(rows: int, start_ns: int, end_ns: int) -> float | None:
+    """Calculate throughput from the unrounded elapsed interval."""
+    elapsed_ns = end_ns - start_ns
+    if elapsed_ns <= 0:
+        return None
+    return round(rows * 1_000_000_000 / elapsed_ns, 2)
+
+
 def reconcile_batch(
     reconciler: AthenaReconciler | None,
     config: BatchConfig,
@@ -139,6 +155,7 @@ def reconcile_batch(
             "reconciliation", "SKIPPED", reason="dependency_disabled",
         )
         return
+    reconciliation_started_ns = perf_counter_ns()
     log_batch_event(
         run_record, "reconciliation_started",
         "Athena reconciliation started", "reconciliation", "STARTED",
@@ -163,6 +180,7 @@ def reconcile_batch(
             run_record, "reconciliation_failed",
             "Athena reconciliation failed", "reconciliation", "FAILED",
             level="ERROR", error_type=type(exc).__name__,
+            duration_ms=elapsed_ms(reconciliation_started_ns),
         )
         raise
 
@@ -176,6 +194,7 @@ def reconcile_batch(
         actual_records=result["athena_records"],
         difference=result["difference"],
         query_execution_id=result["query_execution_id"],
+        duration_ms=elapsed_ms(reconciliation_started_ns),
     )
     if result["reconciliation_status"] == "MISMATCH":
         raise RuntimeError(
@@ -280,6 +299,7 @@ def register_partition_with_logging(
     run_record: dict[str, Any],
 ) -> str:
     """Instrument the existing Glue registration operation."""
+    catalog_started_ns = perf_counter_ns()
     if catalog is not None:
         log_batch_event(
             run_record, "glue_registration_started",
@@ -297,6 +317,7 @@ def register_partition_with_logging(
             run_record, "glue_partition_verified",
             "Glue partition registered or already correct",
             "catalog", status,
+            duration_ms=elapsed_ms(catalog_started_ns),
         )
     return status
 
@@ -308,6 +329,7 @@ def process_batch(
     catalog: GlueCatalogType | None,
     reconciler: AthenaReconciler | None = None,
 ) -> None:
+    batch_started_ns = perf_counter_ns()
     run_id = generate_run_id()
     started_at = utc_now()
 
@@ -336,6 +358,7 @@ def process_batch(
     }
 
     current_stage = "initialization"
+    stage_started_ns = perf_counter_ns()
     try:
         log_batch_event(
             run_record, event="batch_started",
@@ -348,6 +371,7 @@ def process_batch(
         # -----------------------------------------------------------
 
         current_stage = "source"
+        stage_started_ns = perf_counter_ns()
         source_status = "EXISTS"
         if not source_path.exists():
             log_batch_event(
@@ -372,6 +396,7 @@ def process_batch(
         log_batch_event(
             run_record, "source_available",
             "Raw source available locally", "source", source_status,
+            duration_ms=elapsed_ms(stage_started_ns),
         )
 
         # -----------------------------------------------------------
@@ -379,6 +404,7 @@ def process_batch(
         # -----------------------------------------------------------
 
         current_stage = "checksum"
+        stage_started_ns = perf_counter_ns()
         source_checksum = calculate_file_checksum(source_path)
 
         run_record["source_checksum"] = source_checksum
@@ -387,6 +413,7 @@ def process_batch(
         log_batch_event(
             run_record, "source_checksum_calculated",
             "Raw source checksum calculated", "checksum", "SUCCESS",
+            duration_ms=elapsed_ms(stage_started_ns),
         )
 
         # -----------------------------------------------------------
@@ -394,6 +421,7 @@ def process_batch(
         # -----------------------------------------------------------
 
         current_stage = "idempotency"
+        stage_started_ns = perf_counter_ns()
         already_processed = successful_batch_exists(
             batch_id=config.batch_id,
             source_checksum=source_checksum,
@@ -403,6 +431,7 @@ def process_batch(
             run_record, "idempotency_checked",
             "Historical processing state checked", "idempotency",
             "MATCH" if already_processed else "NEW",
+            duration_ms=elapsed_ms(stage_started_ns),
         )
 
         # ===========================================================
@@ -438,6 +467,7 @@ def process_batch(
                     message="Previously processed batch skipped",
                     stage="completion", status="SKIPPED",
                     reason="already_processed_s3_disabled",
+                    duration_ms=elapsed_ms(batch_started_ns),
                 )
                 return
 
@@ -446,6 +476,7 @@ def process_batch(
             # -------------------------------------------------------
 
             current_stage = "publication"
+            stage_started_ns = perf_counter_ns()
             log_batch_event(
                 run_record, "s3_publication_check_started",
                 "Checking existing S3 publication", "publication", "STARTED",
@@ -469,9 +500,18 @@ def process_batch(
                     run_record, "s3_publication_verified",
                     "Existing S3 publication confirmed",
                     "publication", "EXISTS",
+                    duration_ms=elapsed_ms(stage_started_ns),
                 )
 
             else:
+                log_batch_event(
+                    run_record, "s3_publication_check_incomplete",
+                    "Existing S3 publication incomplete",
+                    "publication", "INCOMPLETE",
+                    duration_ms=elapsed_ms(stage_started_ns),
+                )
+                # Time the actual backfill separately from the check.
+                stage_started_ns = perf_counter_ns()
                 print("S3 publication check: INCOMPLETE")
                 print(
                     "Publishing existing local outputs to S3..."
@@ -492,6 +532,7 @@ def process_batch(
                     run_record, "s3_publication_completed",
                     "Existing local outputs published",
                     "publication", "BACKFILLED",
+                    duration_ms=elapsed_ms(stage_started_ns),
                 )
 
                 print(
@@ -507,6 +548,7 @@ def process_batch(
             run_record["s3_bucket"] = storage.bucket
 
             current_stage = "catalog"
+            stage_started_ns = perf_counter_ns()
             glue_status = register_partition_with_logging(
                 catalog=catalog,
                 config=config,
@@ -523,8 +565,10 @@ def process_batch(
                             "quality_object_count"):
                     run_record[f"s3_{key}"] = publish_summary[key]
             current_stage = "reconciliation"
+            stage_started_ns = perf_counter_ns()
             reconcile_batch(reconciler, config, run_record)
             current_stage = "completion"
+            stage_started_ns = perf_counter_ns()
             if (s3_status == "BACKFILLED" or glue_status == "CREATED"
                     or run_record["reconciliation_status"] == "MATCH"):
                 run_record.update(status="SUCCESS", completed_at=utc_now())
@@ -536,6 +580,7 @@ def process_batch(
                 stage="completion",
                 status="SUCCESS" if run_record["status"] == "SUCCESS" else "SKIPPED",
                 reason="already_processed",
+                duration_ms=elapsed_ms(batch_started_ns),
             )
             return
 
@@ -550,6 +595,7 @@ def process_batch(
         # -----------------------------------------------------------
 
         current_stage = "processing"
+        stage_started_ns = perf_counter_ns()
         log_batch_event(
             run_record, "processing_started",
             "Spark batch processing started", "processing", "STARTED",
@@ -577,10 +623,16 @@ def process_batch(
         ]
 
         run_record["processing_status"] = "SUCCESS"
+        processing_finished_ns = perf_counter_ns()
         log_batch_event(
             run_record, "processing_completed",
             "Spark processing and local output writes completed",
             "processing", "SUCCESS",
+            duration_ms=elapsed_ms(stage_started_ns, processing_finished_ns),
+            rows_read=run_record["rows_read"],
+            rows_per_second=rows_per_second(
+                run_record["rows_read"], stage_started_ns, processing_finished_ns
+            ),
         )
         log_batch_event(
             run_record, "quality_metrics_generated",
@@ -598,6 +650,7 @@ def process_batch(
 
         if storage is not None:
             current_stage = "publication"
+            stage_started_ns = perf_counter_ns()
             log_batch_event(
                 run_record, "s3_publication_started",
                 "Publishing new batch outputs", "publication", "STARTED",
@@ -635,6 +688,7 @@ def process_batch(
             log_batch_event(
                 run_record, "s3_publication_completed",
                 "New batch outputs published", "publication", "SUCCESS",
+                duration_ms=elapsed_ms(stage_started_ns),
             )
 
             # -------------------------------------------------------
@@ -642,6 +696,7 @@ def process_batch(
             # -------------------------------------------------------
 
             current_stage = "catalog"
+            stage_started_ns = perf_counter_ns()
             glue_status = register_partition_with_logging(
                 catalog=catalog,
                 config=config,
@@ -664,9 +719,11 @@ def process_batch(
         # -----------------------------------------------------------
 
         current_stage = "reconciliation"
+        stage_started_ns = perf_counter_ns()
         reconcile_batch(reconciler, config, run_record)
 
         current_stage = "completion"
+        stage_started_ns = perf_counter_ns()
         run_record["status"] = "SUCCESS"
         run_record["completed_at"] = utc_now()
 
@@ -676,6 +733,7 @@ def process_batch(
             run_record, event="batch_completed",
             message="Batch execution completed",
             stage="completion", status="SUCCESS",
+            duration_ms=elapsed_ms(batch_started_ns),
             rows_read=run_record["rows_read"],
             valid_records=run_record["valid_records"],
             warning_records=run_record["warning_records"],
@@ -685,6 +743,7 @@ def process_batch(
         print(f"\nBatch complete: {config.batch_id}")
 
     except Exception as exc:
+        failed_ns = perf_counter_ns()
         run_record["status"] = "FAILED"
         run_record["completed_at"] = utc_now()
         run_record["error_type"] = type(exc).__name__
@@ -710,6 +769,8 @@ def process_batch(
             message="Batch execution failed",
             stage=current_stage, status="FAILED", level="ERROR",
             error_type=type(exc).__name__,
+            duration_ms=elapsed_ms(batch_started_ns, failed_ns),
+            stage_duration_ms=elapsed_ms(stage_started_ns, failed_ns),
         )
 
         print(f"\nBatch failed: {config.batch_id}")
@@ -724,6 +785,7 @@ def process_batch(
 
 def main() -> None:
     configure_logging()
+    pipeline_started_ns = perf_counter_ns()
     logger.info(
         "TransitFlow multi-batch pipeline started",
         extra={
@@ -779,6 +841,7 @@ def main() -> None:
                 "stage": current_stage,
                 "status": "FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": elapsed_ms(pipeline_started_ns),
             },
         )
         raise
@@ -789,6 +852,7 @@ def main() -> None:
             "event": "pipeline_completed",
             "stage": "completion",
             "status": "SUCCESS",
+            "duration_ms": elapsed_ms(pipeline_started_ns),
         },
     )
 
