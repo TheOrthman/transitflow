@@ -22,6 +22,13 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.common.config import BatchConfig
 from src.common.logging import configure_logging, get_logger
+from src.common.failure_classification import (
+    ReconciliationMismatchError,
+    SourceUnavailableError,
+    classify_failure,
+    pipeline_failure_info,
+    remember_failure,
+)
 from src.common.run_context import (
     calculate_file_checksum,
     generate_run_id,
@@ -181,10 +188,18 @@ def reconcile_batch(
             "Athena reconciliation failed", "reconciliation", "FAILED",
             level="ERROR", error_type=type(exc).__name__,
             duration_ms=elapsed_ms(reconciliation_started_ns),
+            **classify_failure(exc, "reconciliation").fields(),
         )
         raise
 
     reconciliation_status = result["reconciliation_status"]
+    mismatch_error = None
+    if reconciliation_status == "MISMATCH":
+        mismatch_error = ReconciliationMismatchError(
+            f"Athena reconciliation MISMATCH for {config.batch_id}: "
+            f"expected {result['expected_records']}, "
+            f"found {result['athena_records']}"
+        )
     log_batch_event(
         run_record, "reconciliation_completed",
         "Athena record count compared with Spark count",
@@ -195,13 +210,11 @@ def reconcile_batch(
         difference=result["difference"],
         query_execution_id=result["query_execution_id"],
         duration_ms=elapsed_ms(reconciliation_started_ns),
+        **(classify_failure(mismatch_error, "reconciliation").fields()
+           if mismatch_error is not None else {}),
     )
-    if result["reconciliation_status"] == "MISMATCH":
-        raise RuntimeError(
-            f"Athena reconciliation MISMATCH for {config.batch_id}: "
-            f"expected {result['expected_records']}, "
-            f"found {result['athena_records']}"
-        )
+    if mismatch_error is not None:
+        raise mismatch_error
     print(f"Athena reconciliation: MATCH ({result['athena_records']} records)")
 
 
@@ -387,7 +400,7 @@ def process_batch(
             )
 
             if not downloaded:
-                raise RuntimeError(
+                raise SourceUnavailableError(
                     f"Failed to download source file: "
                     f"{config.source_file}"
                 )
@@ -748,6 +761,9 @@ def process_batch(
         run_record["completed_at"] = utc_now()
         run_record["error_type"] = type(exc).__name__
         run_record["error_message"] = str(exc)
+        failure = classify_failure(exc, current_stage)
+        run_record.update(failure.fields())
+        remember_failure(exc, failure)
 
         if (
             ENABLE_S3_PUBLISH
@@ -762,7 +778,17 @@ def process_batch(
         ):
             run_record["glue_partition_status"] = "FAILED"
 
-        write_run_record(run_record)
+        try:
+            write_run_record(run_record)
+        except Exception as ledger_exc:
+            # Ledger unavailability must not hide the original batch failure.
+            log_batch_event(
+                run_record, event="failure_ledger_write_failed",
+                message="Unable to persist the failed batch record",
+                stage="completion", status="FAILED", level="ERROR",
+                error_type=type(ledger_exc).__name__,
+                **classify_failure(ledger_exc, "completion").fields(),
+            )
 
         log_batch_event(
             run_record, event="batch_failed",
@@ -771,6 +797,7 @@ def process_batch(
             error_type=type(exc).__name__,
             duration_ms=elapsed_ms(batch_started_ns, failed_ns),
             stage_duration_ms=elapsed_ms(stage_started_ns, failed_ns),
+            **failure.fields(),
         )
 
         print(f"\nBatch failed: {config.batch_id}")
@@ -819,6 +846,7 @@ def main() -> None:
         )
 
         current_stage = "execution"
+        failed_during_execution = False
         try:
             for config in BATCHES:
                 process_batch(
@@ -830,8 +858,27 @@ def main() -> None:
                 )
             current_stage = "cleanup"
 
+        except BaseException:
+            failed_during_execution = True
+            raise
         finally:
-            spark.stop()
+            try:
+                spark.stop()
+            except Exception as cleanup_exc:
+                if not failed_during_execution:
+                    raise
+                # Report the secondary cleanup failure without masking the
+                # exception that originally stopped batch execution.
+                logger.error(
+                    "Spark cleanup failed after an execution failure",
+                    extra={
+                        "event": "pipeline_cleanup_failed",
+                        "stage": "cleanup",
+                        "status": "FAILED",
+                        "error_type": type(cleanup_exc).__name__,
+                        **classify_failure(cleanup_exc, "cleanup").fields(),
+                    },
+                )
 
     except Exception as exc:
         logger.error(
@@ -842,6 +889,7 @@ def main() -> None:
                 "status": "FAILED",
                 "error_type": type(exc).__name__,
                 "duration_ms": elapsed_ms(pipeline_started_ns),
+                **pipeline_failure_info(exc, current_stage).fields(),
             },
         )
         raise

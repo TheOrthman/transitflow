@@ -41,6 +41,10 @@ CONTEXT_FIELDS = (
     "difference",
     "query_execution_id",
     "error_type",
+    "failure_category",
+    "failure_stage",
+    "retryable",
+    "recommended_action",
 )
 
 
